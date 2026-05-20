@@ -1,0 +1,1394 @@
+#ArchR Analysis - preprocessing of raw snATAC-seq data 
+#Input is fragment files generated from raw sequencing fastq files using the Cell Ranger ATAC tool.
+
+
+addArchRGenome("mm10")
+
+#create ArchR arrow files
+#I use quite low minTss and minFrags thresholds and thus expect to have many empty and low-quality droplets in the dataset at this point.
+inputPaths <- c("SM5553_fragments.tsv.gz", "SM5554_fragments.tsv.gz", "SM5557_fragments.tsv.gz", "SM5558_fragments.tsv.gz", "SM6104_fragments.tsv.gz", "SM6105_fragments.tsv.gz", "SM6108_fragments.tsv.gz", "SM6109_fragments.tsv.gz")
+names(inputPaths) <- c("Chow1", "WD1", "Chow2", "WD2", "Chow3", "WD3", "Chow4", "WD4")
+
+ArrowFiles <- createArrowFiles(
+  inputFiles = inputPaths,
+  sampleNames = names(inputPaths),
+  minTSS = 4, #WD1 and WD2 used threshold of 2 
+  minFrags = 1000, #WD1 and WD2 used threshold of 500 
+  addTileMat = TRUE,
+  addGeneScoreMat = TRUE
+)
+
+
+
+#Clean up of individual samples 
+#Strategy: When generating the ArrowFiles I used quite low minTss and minFrags thresholds. Thus I expect to have many empty and low-quality droplets in the dataset. 
+#By performing an initial clustering on these noisy datasets, the low-quality nuclei, with similar ambient DNA profile, will end up in the same cluster, which can be removed.
+
+#Clean up - Clustering. 
+#Example of one sample
+Proj_Noisy_Chow1 <- ArchRProject(
+  ArrowFiles = "Chow1.arrow", 
+  outputDirectory = "Analysis_karma",
+  copyArrows = TRUE 
+)
+
+
+#Add log10(nFrags) info to ArchR objects
+#Example of one sample
+df <- log10(Proj_Noisy_Chow1$nFrags)
+Proj_Noisy_Chow1$log10nFrags <- df
+
+
+#Clean up - Dimensional reduction
+#In WD samples, the varFeatures parameter was set higher compared to chow samples, because this was required to allow low-quality droplets to be separated from high-quality droplets in the UMAP of these samples. 
+#Example of one sample
+
+Proj_Noisy_Chow1 <- addIterativeLSI(
+    ArchRProj = Proj_Noisy_Chow1,
+    useMatrix = "TileMatrix", 
+    name = "IterativeLSI", 
+    iterations = 8, 
+    clusterParams = list(
+        resolution = c(2), 
+        sampleCells = 10000, 
+        n.start = 10
+    ), 
+    varFeatures = 50000, #WD samples: 120000
+    dimsToUse = 1:30, 
+    force=TRUE
+)
+
+
+
+
+
+
+
+#Clean up - Clustering
+#Example of one sample
+Proj_Noisy_Chow1 <- addClusters(
+    input = Proj_Noisy_Chow1,
+    reducedDims = "IterativeLSI",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = 0.8,
+    force=TRUE
+)
+
+
+
+
+
+#Clean up - Generate UMAP
+#Example of one sample
+Proj_Noisy_Chow1 <- addUMAP(
+    ArchRProj = Proj_Noisy_Chow1, 
+    reducedDims = "IterativeLSI", 
+    name = "UMAP", 
+    nNeighbors = 40, 
+    minDist = 0.4, 
+    metric = "cosine",
+    force=TRUE
+)
+
+
+
+# Specific cluster(s) with low log10(nFragment) count are identified by inspecting UMAP plots plotted with this info per cell
+#Example of one sample
+p1 <- plotEmbedding(ArchRProj = Proj_Noisy_Chow1, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE)
+p2 <- plotEmbedding(ArchRProj = Proj_Noisy_Chow1, colorBy = "cellColData", name = "nFrags", embedding = "UMAP", keepAxis=TRUE)
+p3 <- plotEmbedding(ArchRProj = Proj_Noisy_Chow1, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE)
+plotPDF(p1,p2,p3, name = "Chow1_Noisy-UMAPs.pdf", ArchRProj = Proj_Noisy_Chow1, addDOC = FALSE, width = 5, height = 5)
+
+
+
+#QC figure: Plotting TSS enrichment score vs. log10(nFragments) before (and later after) removal of the identified low-quality cluster(s), is  used to confirm that these droplets indeed are of low quality.
+#Example of one sample
+df <- getCellColData(Proj_Noisy_Chow1, select = c("log10(nFrags)", "TSSEnrichment"))
+p <- ggPoint(
+    x = df[,1], 
+    y = df[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df[,1], probs = 1)),
+    ylim = c(0, quantile(df[,2], probs = 1))
+) + geom_hline(yintercept = 4, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+plotPDF(p, name = "TSS-vs-Frags_NoFiltering_Chow1.pdf", ArchRProj = Proj_Noisy_Chow1, addDOC = FALSE)
+
+
+
+#Removal of low quality cluster(s)
+#Subsetting data to get rid of low-quality nuclei. In, this WD1 example, cluster 11 and 12 are removed. 
+idxSample <- BiocGenerics::which(Proj_Noisy_WD1$Clusters %in% c("C1","C2","C3","C4","C5","C6","C7","C8","C9","C10","C13","C14","C15","C16","C17"))
+cellsSample <- Proj_Noisy_WD1$cellNames[idxSample]
+Cleaner_WD1<-Proj_Noisy_WD1[cellsSample, ] 
+
+#QC plots after filtering step 
+
+#QC figure: Plotting TSS enrichment score vs. log10(nFragments) after removal of the identified low-quality cluster(s), confirms that these droplets indeed were of low quality.
+#Example of one sample
+df <- getCellColData(Cleaner_WD1, select = c("log10(nFrags)", "TSSEnrichment"))
+p <- ggPoint(
+    x = df[,1], 
+    y = df[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df[,1], probs = 1)),
+    ylim = c(0, quantile(df[,2], probs = 1))
+) + geom_hline(yintercept = 4, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+
+plotPDF(p, name = "TSS-vs-Frags_F1_clusterfiltering_WD1_C11C12.pdf", ArchRProj = Cleaner_WD1, addDOC = FALSE)
+
+#For Chow1 sample only, additional filtering was done, to remove part of a cluster that had low log10(nFragments).
+#UMAP coordinates was used for this purpose
+idxSample <- BiocGenerics::which(!(Cleaner_Chow1$Clusters %in% c("C2") & Cleaner_Chow1@embeddings$UMAP$df[,2]<4))
+cellsSample <- Cleaner_Chow1$cellNames[idxSample]
+Cleaner_Chow1<-Cleaner_Chow1[cellsSample, ] 
+
+#QC plots after this additional filtering step 
+df <- getCellColData(Cleaner_Chow1, select = c("log10(nFrags)", "TSSEnrichment"))
+p <- ggPoint(
+    x = df[,1], 
+    y = df[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df[,1], probs = 1)),
+    ylim = c(0, quantile(df[,2], probs = 1))
+) + geom_hline(yintercept = 4, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+
+plotPDF(p, name = "TSS-vs-Frags_F1_clusterfiltering_Chow1_C1_C2partly.pdf", ArchRProj = Cleaner_Chow1, addDOC = FALSE)
+
+
+#Only WD1 and WD samples: 
+#Additional filtering based on minTss and minFrags to match the thresholds that were used for the other samples when the first ArrowFiles were generated in the very beginning.
+#Example of one sample
+idxPass <- which(Cleaner_WD1$TSSEnrichment >= 4)
+cellsPass <- Cleaner_WD1$cellNames[idxPass]
+Cleaner_WD1 <- Cleaner_WD1[cellsPass, ]
+
+idxPass <- which(Cleaner_WD1$nFrags >= 1000)
+cellsPass <- Cleaner_WD1$cellNames[idxPass]
+Cleaner_WD1 <- Cleaner_WD1[cellsPass, ]
+
+
+#QC plots after filtering step 
+df <- getCellColData(Cleaner_WD2, select = c("log10(nFrags)", "TSSEnrichment"))
+p <- ggPoint(
+    x = df[,1], 
+    y = df[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df[,1], probs = 1)),
+    ylim = c(0, quantile(df[,2], probs = 1))
+) + geom_hline(yintercept = 4, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+
+plotPDF(p, name = "TSS-vs-Frags_extraF_TssnFrags_WD2.pdf", ArchRProj = Cleaner_WD1, addDOC = FALSE)
+
+
+
+
+#Next part of the cleanup focuses on doublet removal on sample-separated objects
+
+#The following overall strategy was used:
+#1) Recluster the sample-separated objects 
+#2) Add ArchR doublet scores (without removing any potential doublets yet)
+#4) Identify potential doublet clusters based on evaluation if any cluster express cell type marker genes from >1 cell type
+#5) Evaluate if the identified doublet clusters is associated with higher ArchR doublet scores
+#6) Remove doublet clusters
+#7) Generate QC plots
+#8) Recluster + validate if doublet removal was sufficient
+
+
+#Recluster samples 
+#Example of one sample
+Cleaner_WD1_rec <- addIterativeLSI(
+    ArchRProj = Cleaner_WD1,
+    useMatrix = "TileMatrix", 
+    name = "IterativeLSI", 
+    iterations = 2, 
+    clusterParams = list( #See Seurat::FindClusters
+        resolution = c(2), 
+        sampleCells = 10000, 
+        n.start = 10
+    ), 
+    varFeatures = 25000, 
+    dimsToUse = 1:30,
+    force = TRUE
+)
+
+
+Cleaner_WD1_rec <- addClusters(
+    input = Cleaner_WD1_rec,
+    reducedDims = "IterativeLSI",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = 2.5, #Chow1, Chow3: 0.8 was used
+    force = TRUE 
+)
+
+
+Cleaner_WD1_rec <- addUMAP(
+    ArchRProj = Cleaner_WD1_rec, 
+    reducedDims = "IterativeLSI", 
+    name = "UMAP", 
+    nNeighbors = 40, 
+    minDist = 0.4, 
+    metric = "cosine",
+    force = TRUE
+)
+
+
+#Add ArchR doublet scores
+#Example of one sample
+Cleaner_WD1_rec <- addDoubletScores(
+    input = Cleaner_WD1_rec,
+    k = 10, 
+    knnMethod = "UMAP", 
+    LSIMethod = 1
+)
+
+
+#Generation of UMAP plots including visualisation of doublet scores
+p1 <- plotEmbedding(ArchRProj = Cleaner_WD1_rec, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE)
+p2 <- plotEmbedding(ArchRProj = Cleaner_WD1_rec, colorBy = "cellColData", name = "nFrags", embedding = "UMAP", keepAxis=TRUE)
+p3 <- plotEmbedding(ArchRProj = Cleaner_WD1_rec, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE)
+p4 <- plotEmbedding(ArchRProj = Cleaner_WD1_rec, colorBy = "cellColData", name = "DoubletScore", embedding = "UMAP", keepAxis=TRUE)
+p5 <- plotEmbedding(ArchRProj = Cleaner_WD1_rec, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE) 
+plotPDF(p1,p2,p3,p4,p5, name = "QC-UMAPs_WD1_ID-Doublet_09082021.pdf", ArchRProj = Cleaner_WD1_rec, addDOC = FALSE, width = 5, height = 5)
+
+
+
+#Generate heatmap showing gene expression of cell typer marker genes in each cluster with the aim of identifying clusters with signatures from >1 cell type
+#Example of one sample 
+markersGS <- getMarkerFeatures(
+    ArchRProj = Cleaner_WD1_rec, 
+    useMatrix = "GeneScoreMatrix", 
+    groupBy = "Clusters",
+    bias = c("TSSEnrichment", "log10(nFrags)"),
+    testMethod = "wilcoxon"
+)
+
+markerList <- getMarkers(markersGS, cutOff = "FDR <= 0.01 & Log2FC >= 1.25")
+write.table(markerList, file = "WD1_ID-Doublet.csv", row.names=F, sep=",")
+
+library(ComplexHeatmap)
+
+#marker genes that were used to evaluate cell type gene expression
+markerGenes  <- c(
+    "Alb", "Pck1",  #hepatocyte
+    "Lrat", "Dcn", "Col1a1", "Reln",  #Stellate cell
+    "Acta2", "Col1a1", "Col1a2", "Vcl", "S100a6", "Timp1", #Activated stellate cells
+    "Stab2", "Clec4g", "Dnase1l3", "Lyve1", #LSECs
+    "Vwf", "Pecam1",#VECs
+    "Rspo3", #Pericentral Vasc. Endot.Cells
+    "Adgrg6", #Periportal Vasc. Endot.Cells
+    "Cd3d", "Cd8a", "Cd3g", #"Cxcr6", #TCells  
+    "Clec4f", "Timd4", #Kupffer cells
+    "Lyz2", "Csf1r", "Trem2", "Cd74", #Macrophages
+    "Ccr2", "Ly6c1", "Cx3Cr1", #Monocytes
+    "Cd19", "Cd80", "Pax5", #"Cd40", "Cd86", "Mme", "Ms4a1", "Igkc", "Cd22", "Cd79b", "Cd79a", "Ebf1",  #B cells
+    "Krt7", "Krt19", #Cholangiocytes
+    "Epcam", "Sox9", "Clu", #Liver progenistor cells / oval cells. Also positive for CC markers above
+    "Fcgr4", "Ly6g", "Chil3", "Slpi", #"S100a9","S100a8", "Retnig", "Sepx1", "Csf3r",   #Ly6g is neutrophil marker if also Lyz2 negative
+    "Cd209a", "Lsp1", "Cd74", "Itgax", #DCs marker (latter in human studies at least)
+    "Bcl11a", "Runx2", "Ccr9", "Siglech", "Spib", "Irf8" #Plasmacytoid DC
+  )
+
+
+heatmapGS <- markerHeatmap(
+  seMarker = markersGS, 
+  cutOff = "FDR <= 0.01 & Log2FC >= 1.25", 
+  labelMarkers = markerGenes,
+  transpose = TRUE
+)
+
+ComplexHeatmap::draw(heatmapGS, heatmap_legend_side = "bot", annotation_legend_side = "bot")
+plotPDF(heatmapGS, name = "GeneScores-Marker-Heatmap_WD1_ID-Doublet", width = 8, height = 6, ArchRProj = Cleaner_WD1_rec, addDOC = FALSE)
+
+
+#In addition, cell type marker gene expression was evaluated from UMAPs
+Cleaner_WD1_rec <- addImputeWeights(Cleaner_WD1_rec)
+p <- plotEmbedding(
+    ArchRProj = Cleaner_WD1_rec, 
+    colorBy = "GeneScoreMatrix", 
+    name = "Cd3d", 
+    embedding = "UMAP",
+    quantCut = c(0.01, 0.95),
+    imputeWeights = getImputeWeights(Cleaner_WD1_rec)
+)
+p
+
+
+
+#Subsetting data to get rid of identified doublet clusters.  
+#In WD-samples I (to begin with) only remove doublets arising from non-immune/immune cells (and thus not immune-immune doublets)
+#Example of one sample
+idxSample <- BiocGenerics::which(Cleaner_WD1_rec$Clusters %in% c("C3","C4","C5","C10","C11","C12","C13","C14","C15","C16","C21","C22","C23","C24","C25")) #Clusters I keep
+cellsSample <- Cleaner_WD1_rec$cellNames[idxSample]
+Cleaner_WD1_RemDoub_a<-Cleaner_WD1_rec[cellsSample, ] 
+
+
+#Highligt nuclei I keep in UMAP
+p1 <- plotEmbedding(ArchRProj = Cleaner_WD1_rec, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", highlightCells=cellsSample, keepAxis=TRUE)
+p1
+
+
+#QC plots after doublet filtering step 
+df <- getCellColData(Cleaner_WD1_RemDoub_a, select = c("log10(nFrags)", "TSSEnrichment"))
+p <- ggPoint(
+    x = df[,1], 
+    y = df[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df[,1], probs = 1)),
+    ylim = c(0, quantile(df[,2], probs = 1))
+) + geom_hline(yintercept = 4, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+
+plotPDF(p, name = "TSS-vs-Frags_F2_RemDoub_WD1_a.pdf", ArchRProj = Cleaner_WD1_RemDoub_a, addDOC = FALSE)
+
+
+#Validate cell type marker gene expression in the clusters that remain
+Cleaner_WD2_RemDoub_a <- addImputeWeights(Cleaner_WD2_RemDoub_a)
+
+p <- plotEmbedding(
+    ArchRProj = Cleaner_WD2_RemDoub_a, 
+    colorBy = "GeneScoreMatrix", 
+    name = "Lyz2", 
+    embedding = "UMAP",
+    quantCut = c(0.01, 0.95),
+    imputeWeights = getImputeWeights(Cleaner_WD2_RemDoub_a)
+)
+
+p
+
+
+
+
+#After doublets have been removed (as per section above), I recluster the objects again and re-evaluate presence of doublets.
+#Example of one sample.
+Cleaner_WD2_RemDoub_a <- addIterativeLSI(
+    ArchRProj = Cleaner_WD2_RemDoub_a,
+    useMatrix = "TileMatrix", 
+    name = "IterativeLSI", 
+    iterations = 2, 
+    clusterParams = list( #See Seurat::FindClusters
+        resolution = c(2), 
+        sampleCells = 10000, 
+        n.start = 10
+    ), 
+    varFeatures = 25000, 
+    dimsToUse = 1:30,
+    force = TRUE
+)
+
+
+
+
+Cleaner_WD2_RemDoub_a <- addClusters(
+    input = Cleaner_WD2_RemDoub_a,
+    reducedDims = "IterativeLSI",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = 2.5,
+    force = TRUE 
+)
+
+
+Cleaner_WD2_RemDoub_a <- addUMAP(
+    ArchRProj = Cleaner_WD2_RemDoub_a, 
+    reducedDims = "IterativeLSI", 
+    name = "UMAP", 
+    nNeighbors = 40, 
+    minDist = 0.4, 
+    metric = "cosine",
+    force = TRUE
+)
+
+
+
+#QC plots similar to previously are generated to evaluate presence of doublets
+#Includes UMAPs with doublet scores and marker gene expression. 
+p1 <- plotEmbedding(ArchRProj = Cleaner_Chow4_RemDoub, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE)
+p2 <- plotEmbedding(ArchRProj = Cleaner_Chow4_RemDoub, colorBy = "cellColData", name = "nFrags", embedding = "UMAP", keepAxis=TRUE)
+p3 <- plotEmbedding(ArchRProj = Cleaner_Chow4_RemDoub, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE)
+p4 <- plotEmbedding(ArchRProj = Cleaner_Chow4_RemDoub, colorBy = "cellColData", name = "DoubletScore", embedding = "UMAP", keepAxis=TRUE)
+p5 <- plotEmbedding(ArchRProj = Cleaner_Chow4_RemDoub, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE) 
+
+plotPDF(p1,p2,p3,p4,p5, name = "QC-UMAPs_Chow4_clean_09082021.pdf", ArchRProj = Cleaner_Chow4_RemDoub, addDOC = FALSE, width = 5, height = 5)
+
+
+markersGS <- getMarkerFeatures(
+    ArchRProj = Cleaner_WD1_RemDoub, 
+    useMatrix = "GeneScoreMatrix", 
+    groupBy = "Clusters",
+    bias = c("TSSEnrichment", "log10(nFrags)"),
+    testMethod = "wilcoxon"
+)
+
+
+markerList <- getMarkers(markersGS, cutOff = "FDR <= 0.01 & Log2FC >= 1.25")
+write.table(markerList, file = "WD1_clean.csv", row.names=F, sep=",")
+
+
+
+library(ComplexHeatmap)
+markerGenes  <- c(
+    "Alb", "Pck1",  #hepatocyte
+    "Lrat", "Dcn", "Col1a1", "Reln",  #Stellate cell
+    "Acta2", "Col1a1", "Col1a2", "Vcl", "S100a6", "Timp1", #Activated stellate cells
+    "Stab2", "Clec4g", "Dnase1l3", "Lyve1", #LSECs
+    "Vwf", "Pecam1",#VECS
+    "Rspo3", #Pericentral Vasc. Endot.Cells
+    "Adgrg6", #Periportal Vasc. Endot.Cells
+    "Cd3d", "Cd8a", "Cd3g", "Cxcr6", #TCells  
+    "Clec4f", "Timd4", #Kupffer
+    "Lyz2", "Csf1r", "Trem2", "Cd74", #Macro
+    "Ccr2", "Ly6c1", "Cx3Cr1", #monocytes
+    "Cd19", "Cd80", "Pax5", "Cd40", "Cd86", "Mme", "Ms4a1", "Igkc", "Cd22", "Cd79b", "Cd79a", "Ebf1",  #B cells (NB some of them from human settings)
+    "Krt7", "Krt19", #CCs
+    "Epcam", "Sox9", "Clu", #Liver progenistor cells / oval cells. Also positive for CC markers above
+    "Fcgr4", "Ly6g", "Chil3", "Slpi", "S100a9","S100a8", "Retnig", "Sepx1", "Csf3r",   #Ly6g is neutrophil marker if also Lyz2 negative
+    "Cd209a", "Lsp1", "Cd74", "Itgax", #DCs marker (latter in human studies at least)
+    "Bcl11a", "Runx2", "Ccr9", "Siglech", "Spib", "Irf8" #Plasmacytoid DC
+  )
+
+
+
+heatmapGS <- markerHeatmap(
+  seMarker = markersGS, 
+  cutOff = "FDR <= 0.01 & Log2FC >= 1.25", 
+  labelMarkers = markerGenes,
+  transpose = TRUE
+)
+
+ComplexHeatmap::draw(heatmapGS, heatmap_legend_side = "bot", annotation_legend_side = "bot")
+plotPDF(heatmapGS, name = "GeneScores-Marker-Heatmap_WD1_clean", width = 8, height = 6, ArchRProj = Cleaner_WD1_RemDoub, addDOC = FALSE)
+
+
+Cleaner_WD1_RemDoub <- addImputeWeights(Cleaner_WD1_RemDoub)
+
+p <- plotEmbedding(
+    ArchRProj = Cleaner_WD1_RemDoub, 
+    colorBy = "GeneScoreMatrix", 
+    name = "Cd19", 
+    embedding = "UMAP",
+    quantCut = c(0.01, 0.95),
+    imputeWeights = getImputeWeights(Cleaner_WD1_RemDoub)
+)
+
+p
+
+
+#In case of chow samples: It was determined, that doublets had been removed sufficiently from these sample-separated objects at this point.
+#In case of WD samples: These needed additional doublet removal reflecting that immune-immune doublets had been ignored previously.
+#Thus, immune cells were reclustered from the "Cleaner_WDX_rec" objects above, to identify additional doublets.
+
+#Below is Relevant for WD1, WD2, WD3, WD4: 
+#Subsetting immune cells from the "Cleaner_WDx_rec" objects to identify additional immune-immune doublets
+
+#Subsetting data to obtain objects with only immune cells
+#Example of one sample
+idxSample <- BiocGenerics::which(Cleaner_WD1_rec$Clusters %in% c("C13","C14","C15","C16","C21","C22","C23","C24","C25"))
+cellsSample <- Cleaner_WD1_rec$cellNames[idxSample]
+Cleaner_WD1_immune<-Cleaner_WD1_rec[cellsSample, ] 
+
+
+
+#Recluster immune subsets 
+#Example of one sample
+Cleaner_WD1_immune <- addIterativeLSI(
+    ArchRProj = Cleaner_WD1_immune,
+    useMatrix = "TileMatrix", 
+    name = "IterativeLSI", 
+    iterations = 2, 
+    clusterParams = list( #See Seurat::FindClusters
+        resolution = c(2), 
+        sampleCells = 10000, 
+        n.start = 10
+    ), 
+    varFeatures = 50000, 
+    dimsToUse = 1:30,
+    force = TRUE
+)
+
+
+
+
+Cleaner_WD1_immune <- addClusters(
+    input = Cleaner_WD1_immune,
+    reducedDims = "IterativeLSI",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = 0.8,
+    force = TRUE 
+)
+
+
+Cleaner_WD1_immune <- addUMAP(
+    ArchRProj = Cleaner_WD1_immune, 
+    reducedDims = "IterativeLSI", 
+    name = "UMAP", 
+    nNeighbors = 40, 
+    minDist = 0.4, 
+    metric = "cosine",
+    force = TRUE
+)
+
+
+#Generation of UMAP plots including visualisation of doublet score
+p1 <- plotEmbedding(ArchRProj = Cleaner_WD1_immune, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE)
+p2 <- plotEmbedding(ArchRProj = Cleaner_WD1_immune, colorBy = "cellColData", name = "nFrags", embedding = "UMAP", keepAxis=TRUE)
+p3 <- plotEmbedding(ArchRProj = Cleaner_WD1_immune, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE)
+p4 <- plotEmbedding(ArchRProj = Cleaner_WD1_immune, colorBy = "cellColData", name = "DoubletScore", embedding = "UMAP", keepAxis=TRUE)
+p5 <- plotEmbedding(ArchRProj = Cleaner_WD1_immune, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE) 
+plotPDF(p1,p2,p3,p4,p5, name = "QC-UMAPs_WD1_immune_09082021.pdf", ArchRProj = Cleaner_WD1_immune, addDOC = FALSE, width = 5, height = 5)
+
+
+#Evaluate cell type marker gene expression in clusters
+markersGS <- getMarkerFeatures(
+    ArchRProj = Cleaner_WD1_immune, 
+    useMatrix = "GeneScoreMatrix", 
+    groupBy = "Clusters",
+    bias = c("TSSEnrichment", "log10(nFrags)"),
+    testMethod = "wilcoxon"
+)
+
+markerList <- getMarkers(markersGS, cutOff = "FDR <= 0.01 & Log2FC >= 1.25")
+write.table(markerList, file = "WD1_immune.csv", row.names=F, sep=",")
+
+
+
+library(ComplexHeatmap)
+markerGenes  <- c(
+    "Alb", "Pck1",  #hepatocyte
+    "Lrat", "Dcn", "Col1a1", "Reln",  #Stellate cell
+    "Acta2", "Col1a1", "Col1a2", "Vcl", "S100a6", "Timp1", #Activated stellate cells
+    "Stab2", "Clec4g", "Dnase1l3", "Lyve1", #LSECs
+    "Vwf", "Pecam1",#VECS
+    "Rspo3", #Pericentral Vasc. Endot.Cells
+    "Adgrg6", #Periportal Vasc. Endot.Cells
+    "Cd3d", "Cd8a", "Cd3g", "Cxcr6", #TCells  
+    "Clec4f", "Timd4", #Kupffer
+    "Lyz2", "Csf1r", "Trem2", "Cd74", #Macro
+    "Ccr2", "Ly6c1", "Cx3Cr1", #monocytes
+    "Cd19", "Cd80", "Pax5", "Cd40", "Cd86", "Mme", "Ms4a1", "Igkc", "Cd22", "Cd79b", "Cd79a", "Ebf1",  #B cells (NB some of them from human settings)
+    "Krt7", "Krt19", #CCs
+    "Epcam", "Sox9", "Clu", #Liver progenistor cells / oval cells. Also positive for CC markers above
+    "Fcgr4", "Ly6g", "Chil3", "Slpi", "S100a9","S100a8", "Retnig", "Sepx1", "Csf3r",   #Ly6g is neutrophil marker if also Lyz2 negative
+    "Cd209a", "Lsp1", "Cd74", "Itgax", #DCs marker (latter in human studies at least)
+    "Bcl11a", "Runx2", "Ccr9", "Siglech", "Spib", "Irf8" #Plasmacytoid DC
+  )
+
+
+heatmapGS <- markerHeatmap(
+  seMarker = markersGS, 
+  cutOff = "FDR <= 0.01 & Log2FC >= 1.25", 
+  labelMarkers = markerGenes,
+  transpose = TRUE
+)
+
+ComplexHeatmap::draw(heatmapGS, heatmap_legend_side = "bot", annotation_legend_side = "bot")
+plotPDF(heatmapGS, name = "GeneScores-Marker-Heatmap_WD1_immune", width = 8, height = 6, ArchRProj = Cleaner_WD1_immune, addDOC = FALSE)
+
+
+#ADditional evaluation of cell type marker gene expression in clusters
+Cleaner_WD1_immune <- addImputeWeights(Cleaner_WD1_immune)
+p <- plotEmbedding(
+    ArchRProj = Cleaner_WD1_immune, 
+    colorBy = "GeneScoreMatrix", 
+    name = "Cd3d", 
+    embedding = "UMAP",
+    quantCut = c(0.01, 0.95),
+    imputeWeights = getImputeWeights(Cleaner_WD1_immune)
+)
+p
+
+#I find the IDs of those immune-immune doublets I want to remove from overall WD objects
+idxSample <- BiocGenerics::which(Cleaner_WD1_immune$Clusters %in% c("C1"))
+cellsSample <- Cleaner_WD1_immune$cellNames[idxSample]
+
+
+#Highlight the cell IDs identified as potential immune-immune-doublets on the overall object UMAPs 
+p1 <- plotEmbedding(ArchRProj = Cleaner_WD1_rec, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", highlightCells=cellsSample, keepAxis=TRUE)
+plotPDF(p1, name = "QC-UMAPs_WD1_immuneDoub_09082021.pdf", ArchRProj = Cleaner_WD1_rec, addDOC = FALSE, width = 5, height = 5)
+
+
+#Removal of immune-immune cell doublets to generate the final WD sample separated objects. 
+#Example of one sample
+idxSample <- BiocGenerics::which(!(Cleaner_WD1_RemDoub_a$cellNames %in% cellsSample))
+cellsSample <- Cleaner_WD1_RemDoub_a$cellNames[idxSample]
+Cleaner_WD1_RemDoub_final<-Cleaner_WD1_RemDoub_a[cellsSample, ] 
+
+
+
+#QC plots after doublet filtering step 
+#Example of one sample
+df <- getCellColData(Cleaner_WD1_RemDoub_final, select = c("log10(nFrags)", "TSSEnrichment"))
+p <- ggPoint(
+    x = df[,1], 
+    y = df[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df[,1], probs = 1)),
+    ylim = c(0, quantile(df[,2], probs = 1))
+) + geom_hline(yintercept = 4, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+plotPDF(p, name = "TSS-vs-Frags_F2_RemDoub_WD1_final.pdf", ArchRProj = Cleaner_WD1_RemDoub_final, addDOC = FALSE)
+
+
+
+
+#After all doublets have beeen removed, I recluster WD objects again 
+#Example of one sample
+Cleaner_WD1_RemDoub_final <- addIterativeLSI(
+    ArchRProj = Cleaner_WD1_RemDoub_final,
+    useMatrix = "TileMatrix", 
+    name = "IterativeLSI", 
+    iterations = 2, 
+    clusterParams = list( #See Seurat::FindClusters
+        resolution = c(2), 
+        sampleCells = 10000, 
+        n.start = 10
+    ), 
+    varFeatures = 25000, 
+    dimsToUse = 1:30,
+    force = TRUE
+)
+
+
+
+
+Cleaner_WD1_RemDoub_final <- addClusters(
+    input = Cleaner_WD1_RemDoub_final,
+    reducedDims = "IterativeLSI",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = 0.8,
+    force = TRUE 
+)
+
+
+Cleaner_WD1_RemDoub_final <- addUMAP(
+    ArchRProj = Cleaner_WD1_RemDoub_final, 
+    reducedDims = "IterativeLSI", 
+    name = "UMAP", 
+    nNeighbors = 40, 
+    minDist = 0.4, 
+    metric = "cosine",
+    force = TRUE
+)
+
+
+
+#Generation of UMAP plots including doublet score
+p1 <- plotEmbedding(ArchRProj = Cleaner_WD1_RemDoub_final, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE)
+p2 <- plotEmbedding(ArchRProj = Cleaner_WD1_RemDoub_final, colorBy = "cellColData", name = "nFrags", embedding = "UMAP", keepAxis=TRUE)
+p3 <- plotEmbedding(ArchRProj = Cleaner_WD1_RemDoub_final, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE)
+p4 <- plotEmbedding(ArchRProj = Cleaner_WD1_RemDoub_final, colorBy = "cellColData", name = "DoubletScore", embedding = "UMAP", keepAxis=TRUE)
+p5 <- plotEmbedding(ArchRProj = Cleaner_WD1_RemDoub_final, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE)
+plotPDF(p1,p2,p3,p4,p5, name = "QC-UMAPs_WD1_clean_09082021.pdf", ArchRProj = Cleaner_WD1_RemDoub_final, addDOC = FALSE, width = 5, height = 5)
+
+
+#Evaluation of cell type gene expression in objects
+markersGS <- getMarkerFeatures(
+    ArchRProj = Cleaner_WD1_RemDoub_final, 
+    useMatrix = "GeneScoreMatrix", 
+    groupBy = "Clusters",
+    bias = c("TSSEnrichment", "log10(nFrags)"),
+    testMethod = "wilcoxon"
+)
+
+
+markerList <- getMarkers(markersGS, cutOff = "FDR <= 0.01 & Log2FC >= 1.25")
+write.table(markerList, file = "WD1_RemDoub_final.csv", row.names=F, sep=",")
+
+
+
+library(ComplexHeatmap)
+markerGenes  <- c(
+    "Alb", "Pck1",  #hepatocyte
+    "Lrat", "Dcn", "Col1a1", "Reln",  #Stellate cell
+    "Acta2", "Col1a1", "Col1a2", "Vcl", "S100a6", "Timp1", #Activated stellate cells
+    "Stab2", "Clec4g", "Dnase1l3", "Lyve1", #LSECs
+    "Vwf", "Pecam1",#VECS
+    "Rspo3", #Pericentral Vasc. Endot.Cells
+    "Adgrg6", #Periportal Vasc. Endot.Cells
+    "Cd3d", "Cd8a", "Cd3g", "Cxcr6", #TCells  
+    "Clec4f", "Timd4", #Kupffer
+    "Lyz2", "Csf1r", "Trem2", "Cd74", #Macro
+    "Ccr2", "Ly6c1", "Cx3Cr1", #monocytes
+    "Cd19", "Cd80", "Pax5", "Cd40", "Cd86", "Mme", "Ms4a1", "Igkc", "Cd22", "Cd79b", "Cd79a", "Ebf1",  #B cells (NB some of them from human settings)
+    "Krt7", "Krt19", #CCs
+    "Epcam", "Sox9", "Clu", #Liver progenistor cells / oval cells. Also positive for CC markers above
+    "Fcgr4", "Ly6g", "Chil3", "Slpi", "S100a9","S100a8", "Retnig", "Sepx1", "Csf3r",   #Ly6g is neutrophil marker if also Lyz2 negative
+    "Cd209a", "Lsp1", "Cd74", "Itgax", #DCs marker (latter in human studies at least)
+    "Bcl11a", "Runx2", "Ccr9", "Siglech", "Spib", "Irf8", #Plasmacytoid DC
+    "Zfp697"
+  )
+
+
+heatmapGS <- markerHeatmap(
+  seMarker = markersGS, 
+  cutOff = "FDR <= 0.01 & Log2FC >= 1.25", 
+  labelMarkers = markerGenes,
+  transpose = TRUE
+)
+
+ComplexHeatmap::draw(heatmapGS, heatmap_legend_side = "bot", annotation_legend_side = "bot")
+plotPDF(heatmapGS, name = "GeneScores-Marker-Heatmap_WD1_clean.pdf", width = 8, height = 6, ArchRProj = Cleaner_WD1_RemDoub_final, addDOC = FALSE)
+
+
+#Validate marker gene expression in clusters
+Cleaner_WD1_RemDoub_final <- addImputeWeights(Cleaner_WD4_RemDoub_final)
+
+p <- plotEmbedding(
+    ArchRProj = Cleaner_WD4_RemDoub_final, 
+    colorBy = "GeneScoreMatrix", 
+    name = "Lyz2", 
+    embedding = "UMAP",
+    quantCut = c(0.01, 0.95),
+    imputeWeights = getImputeWeights(Cleaner_WD4_RemDoub_final)
+)
+
+p
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#The 8 datasets are next merged
+#This made doublets in low-abundant epithelial clusters more apparent. 
+#Thus, hepatocyte, cholangiocyte and EMT doublets are next identified and removed from the merged project following the same strategy as previously. 
+#I.e. doublets identified based on ArchR doublet score and expression of marker genes from >1 cell type
+
+#Below objects are merged 
+Cleaner_Chow1_RemDoub
+Cleaner_Chow2_RemDoub
+Cleaner_Chow3_RemDoub
+Cleaner_Chow4_RemDoub
+
+Cleaner_WD1_RemDoub_final
+Cleaner_WD2_RemDoub_final
+Cleaner_WD3_RemDoub_final
+Cleaner_WD4_RemDoub_final
+
+
+
+
+
+#I extract the cell ID barcodes from the droplets present in these objects
+#Example of one sample
+barcodes_chow1 <- gsub("Chow1#","",Cleaner_Chow1_RemDoub$cellNames)
+head(barcodes_chow1)
+write.csv(barcodes_chow1,"/data/Grontved/students/TVD/ArchR_reg_WD_coh/Analysis_karma/Barcodes_chow1.csv", row.names = FALSE)
+
+
+#Jeg laver nye arrow filer der kun indeholder de gode BCs. 
+#New arrow files are generated that contain droplets with above cell barcodes 
+#Example of one sample 
+inputPaths <- c("/data/Grontved/students/TVD/ArchR_reg_WD_coh/ArchR_CellrangerOutput/5553/outs/SM5553_fragments.tsv.gz", "/data/Grontved/students/TVD/ArchR_reg_WD_coh/ArchR_CellrangerOutput/5554/outs/SM5554_fragments.tsv.gz", "/data/Grontved/students/TVD/ArchR_reg_WD_coh/ArchR_CellrangerOutput/5557/outs/SM5557_fragments.tsv.gz", "/data/Grontved/students/TVD/ArchR_reg_WD_coh/ArchR_CellrangerOutput/5558/outs/SM5558_fragments.tsv.gz", "/data/Grontved/students/TVD/ArchR_reg_WD_coh/ArchR_CellrangerOutput/6104/outs/SM6104_fragments.tsv.gz", "/data/Grontved/students/TVD/ArchR_reg_WD_coh/ArchR_CellrangerOutput/6105/outs/SM6105_fragments.tsv.gz", "/data/Grontved/students/TVD/ArchR_reg_WD_coh/ArchR_CellrangerOutput/6108/outs/SM6108_fragments.tsv.gz", "/data/Grontved/students/TVD/ArchR_reg_WD_coh/ArchR_CellrangerOutput/6109/outs/SM6109_fragments.tsv.gz")
+names(inputPaths) <- c("Chow1", "WD1", "Chow2", "WD2", "Chow3", "WD3", "Chow4", "WD4")
+
+
+Chow1_Clean <- createArrowFiles(
+  inputFiles = inputPaths[1],
+  sampleNames = names(inputPaths[1]),
+  outputNames = c("Chow1_clean"),
+  minTSS = 2, #has already been filtered on this parameter
+  minFrags = 500, #has already been filtered on this parameter
+  addTileMat = TRUE,
+  addGeneScoreMat = TRUE,
+  validBarcodes = barcodes_chow1
+)
+
+
+#The 8 datasets are merged
+ArrowFiles <- c("Chow1_clean.arrow", "Chow2_clean.arrow", "Chow3_clean.arrow", "Chow4_clean.arrow", "WD1_clean.arrow", "WD2_clean.arrow", "WD3_clean.arrow", "WD4_clean.arrow")
+
+
+Proj_WD_Chow <- ArchRProject(
+  ArrowFiles = ArrowFiles, 
+  outputDirectory = "Analysis_karma_biology",
+  copyArrows = TRUE 
+)
+
+
+
+#Add info on experimental day to cellColData 
+ExpDay <- gsub("WD|Chow","",Proj_WD_Chow$Sample)
+head(ExpDay)
+Proj_WD_Chow$ExpDay <- ExpDay
+
+
+#Add log10(nFrags) to cellColldata
+df <- log10(Proj_WD_Chow$nFrags)
+Proj_WD_Chow$log10nFrags <- df
+
+#Add doublet score info
+Proj_WD_Chow <- addDoubletScores(
+    input = Proj_WD_Chow,
+    k = 10, #Refers to how many cells near a "pseudo-doublet" to count.
+    knnMethod = "UMAP", #Refers to the embedding to use for nearest neighbor search with doublet projection.
+    LSIMethod = 1
+)
+
+
+
+
+#QC plots for sample comparison
+p1 <- plotGroups(
+    ArchRProj = Proj_WD_Chow, 
+    groupBy = "Sample", 
+    colorBy = "cellColData", 
+    name = "TSSEnrichment",
+    plotAs = "ridges"
+   )
+
+
+p2 <- plotGroups(
+    ArchRProj = Proj_WD_Chow, 
+    groupBy = "Sample", 
+    colorBy = "cellColData", 
+    name = "TSSEnrichment",
+    plotAs = "violin",
+    alpha = 0.4,
+    addBoxPlot = TRUE
+   )
+
+p3 <- plotGroups(
+    ArchRProj = Proj_WD_Chow, 
+    groupBy = "Sample", 
+    colorBy = "cellColData", 
+    name = "log10(nFrags)",
+    plotAs = "ridges"
+   )
+
+p4 <- plotGroups(
+    ArchRProj = Proj_WD_Chow, 
+    groupBy = "Sample", 
+    colorBy = "cellColData", 
+    name = "log10(nFrags)",
+    plotAs = "violin",
+    alpha = 0.4,
+    addBoxPlot = TRUE
+   )
+plotPDF(p1,p2,p3,p4, name = "QC-Sample-Statistics.pdf", ArchRProj = Proj_WD_Chow, addDOC = FALSE, width = 4, height = 4)
+
+
+
+
+#More QC plots
+p1 <- plotFragmentSizes(ArchRProj = Proj_WD_Chow) #change x-axes by parameter maxSize=500
+p2 <- plotTSSEnrichment(ArchRProj = Proj_WD_Chow)
+plotPDF(p1,p2, name = "QC-Sample-FragSizes-TSSProfile.pdf", ArchRProj = Proj_WD_Chow, addDOC = FALSE, width = 5, height = 5)
+
+
+
+#LSI and clustering of the merged project
+Proj_WD_Chow <- addIterativeLSI(
+    ArchRProj = Proj_WD_Chow,
+    useMatrix = "TileMatrix", 
+    name = "IterativeLSI", 
+    iterations = 2, 
+    clusterParams = list( #See Seurat::FindClusters
+        resolution = c(2), 
+        sampleCells = 67423, 
+        n.start = 10
+    ), 
+    varFeatures = 25000, 
+    dimsToUse = 1:30,
+    sampleCellsPre=67423
+)
+
+
+
+#Clustering of the merged project
+Proj_WD_Chow <- addClusters(
+    input = Proj_WD_Chow,
+    reducedDims = "IterativeLSI",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = 0.8
+)
+
+
+
+#UMAP of the merged project
+Proj_WD_Chow <- addUMAP(
+    ArchRProj = Proj_WD_Chow, 
+    reducedDims = "IterativeLSI", 
+    name = "UMAP", 
+    nNeighbors = 40, 
+    minDist = 0.4, 
+    metric = "cosine"
+)
+
+
+
+#Generation of UMAP plots
+p1 <- plotEmbedding(ArchRProj = Proj_WD_Chow, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE)
+p2 <- plotEmbedding(ArchRProj = Proj_WD_Chow, colorBy = "cellColData", name = "Sample", embedding = "UMAP")
+p3 <- plotEmbedding(ArchRProj = Proj_WD_Chow, colorBy = "cellColData", name = "nFrags", embedding = "UMAP", keepAxis=TRUE)
+p4 <- plotEmbedding(ArchRProj = Proj_WD_Chow, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE)
+p5 <- plotEmbedding(ArchRProj = Proj_WD_Chow, colorBy = "cellColData", name = "DoubletScore", embedding = "UMAP", keepAxis=TRUE)
+p6 <- plotEmbedding(ArchRProj = Proj_WD_Chow, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE) 
+plotPDF(p1,p2,p3,p4,p5,p6, name = "QC-UMAPs_ID-HC-Doublets.pdf", ArchRProj = Proj_WD_Chow, addDOC = FALSE, width = 5, height = 5)
+
+
+
+
+#Sub-clustering of epithelial clusters (hepatocytes, cholangiocytes, and EMT)  to remove doublets within these small clusters
+idxSample <- BiocGenerics::which(Proj_WD_Chow$Clusters %in% c("C1","C2","C3","C17","C18"))
+cellsSample <- Proj_WD_Chow$cellNames[idxSample]
+MergedProj_HC_CC_OC<-Proj_WD_Chow[cellsSample, ] 
+
+
+
+#Reclustering of epithelial subset
+MergedProj_HC_CC_OC <- addIterativeLSI(
+    ArchRProj = MergedProj_HC_CC_OC,
+    useMatrix = "TileMatrix", 
+    name = "IterativeLSI", 
+    iterations = 2, 
+    clusterParams = list( #See Seurat::FindClusters
+        resolution = c(2), 
+        sampleCells = 10000, 
+        n.start = 10
+    ), 
+    varFeatures = 25000, 
+    dimsToUse = 1:30,
+    force = TRUE
+)
+
+
+
+MergedProj_HC_CC_OC <- addClusters(
+    input = MergedProj_HC_CC_OC,
+    reducedDims = "IterativeLSI",
+    method = "Seurat",
+    name = "Clusters",
+    resolution = 3, #default 0.8
+    force = TRUE 
+)
+
+
+MergedProj_HC_CC_OC <- addUMAP(
+    ArchRProj = MergedProj_HC_CC_OC, 
+    reducedDims = "IterativeLSI", 
+    name = "UMAP", 
+    nNeighbors = 40, 
+    minDist = 0.4, 
+    metric = "cosine",
+    force = TRUE
+)
+
+
+#Generation of UMAPs including visualisation of doublet score
+p1 <- plotEmbedding(ArchRProj = MergedProj_HC_CC_OC, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE)
+p2 <- plotEmbedding(ArchRProj = MergedProj_HC_CC_OC, colorBy = "cellColData", name = "nFrags", embedding = "UMAP", keepAxis=TRUE)
+p3 <- plotEmbedding(ArchRProj = MergedProj_HC_CC_OC, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE)
+p4 <- plotEmbedding(ArchRProj = MergedProj_HC_CC_OC, colorBy = "cellColData", name = "DoubletScore", embedding = "UMAP", keepAxis=TRUE)
+p5 <- plotEmbedding(ArchRProj = MergedProj_HC_CC_OC, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE) 
+plotPDF(p1,p2,p3,p4,p5, name = "QC-UMAPs_HC_OC_CC_res3.pdf", ArchRProj = MergedProj_HC_CC_OC, addDOC = FALSE, width = 5, height = 5)
+
+
+
+
+
+
+
+#I generate  sample-separatedUMAP
+idxSample <- BiocGenerics::which(MergedProj_HC_CC_OC$Sample %in% "Chow1")
+cellsSample <- MergedProj_HC_CC_OC$cellNames[idxSample]
+MergedProj_HC_CC_OC_Chow1<- MergedProj_HC_CC_OC[cellsSample, ]
+
+idxSample <- BiocGenerics::which(MergedProj_HC_CC_OC$Sample %in% "Chow2")
+cellsSample <- MergedProj_HC_CC_OC$cellNames[idxSample]
+MergedProj_HC_CC_OC_Chow2<- MergedProj_HC_CC_OC[cellsSample, ]
+
+idxSample <- BiocGenerics::which(MergedProj_HC_CC_OC$Sample %in% "Chow3")
+cellsSample <- MergedProj_HC_CC_OC$cellNames[idxSample]
+MergedProj_HC_CC_OC_Chow3<- MergedProj_HC_CC_OC[cellsSample, ]
+
+idxSample <- BiocGenerics::which(MergedProj_HC_CC_OC$Sample %in% "Chow4")
+cellsSample <- MergedProj_HC_CC_OC$cellNames[idxSample]
+MergedProj_HC_CC_OC_Chow4<- MergedProj_HC_CC_OC[cellsSample, ]
+
+idxSample <- BiocGenerics::which(MergedProj_HC_CC_OC$Sample %in% "WD1")
+cellsSample <- MergedProj_HC_CC_OC$cellNames[idxSample]
+MergedProj_HC_CC_OC_WD1<- MergedProj_HC_CC_OC[cellsSample, ]
+
+
+idxSample <- BiocGenerics::which(MergedProj_HC_CC_OC$Sample %in% "WD2")
+cellsSample <- MergedProj_HC_CC_OC$cellNames[idxSample]
+MergedProj_HC_CC_OC_WD2<- MergedProj_HC_CC_OC[cellsSample, ]
+
+
+idxSample <- BiocGenerics::which(MergedProj_HC_CC_OC$Sample %in% "WD3")
+cellsSample <- MergedProj_HC_CC_OC$cellNames[idxSample]
+MergedProj_HC_CC_OC_WD3<- MergedProj_HC_CC_OC[cellsSample, ]
+
+
+idxSample <- BiocGenerics::which(MergedProj_HC_CC_OC$Sample %in% "WD4")
+cellsSample <- MergedProj_HC_CC_OC$cellNames[idxSample]
+MergedProj_HC_CC_OC_WD4<- MergedProj_HC_CC_OC[cellsSample, ]
+
+
+
+#Evaluation of cell type marker gene expression in epithelial objects with the aim of identifying doublets that show expression from >1 cell type
+markersGS <- getMarkerFeatures(
+    ArchRProj = MergedProj_HC_CC_OC, 
+    useMatrix = "GeneScoreMatrix", 
+    groupBy = "Clusters",
+    bias = c("TSSEnrichment", "log10(nFrags)"),
+    testMethod = "wilcoxon"
+)
+
+markerList <- getMarkers(markersGS, cutOff = "FDR <= 0.01 & Log2FC >= 1.25")
+write.table(markerList, file = "Merged_CC_OC_HC_res3.csv", row.names=F, sep=",")
+
+
+library(ComplexHeatmap)
+markerGenes  <- c(
+    "Alb", "Pck1", "Gck", "Afm", "G6pc","Hamp", "Arg1", "Afp", "Bche",   #hepatocyte
+    "Lrat", "Dcn", "Col1a1", "Reln",  #Stellate cell
+    "Acta2", "Col1a1", "Col1a2", "Vcl", "S100a6", "Timp1", #Activated stellate cells
+    "Stab2", "Clec4g", "Dnase1l3", "Lyve1", #LSECs
+    "Vwf", "Pecam1",#VECS
+    "Rspo3", #Pericentral Vasc. Endot.Cells
+    "Adgrg6", #Periportal Vasc. Endot.Cells
+    "Cd3d", "Cd8a", "Cd3g", "Cxcr6", #TCells  
+    "Clec4f", "Timd4", #Kupffer
+    "Lyz2", "Csf1r", "Trem2", "Cd74", #Macro
+    "Ccr2", "Ly6c1", "Cx3Cr1", #monocytes
+    "Cd19", "Cd80", "Pax5", "Cd40", "Cd86", "Mme", "Ms4a1", "Igkc", "Cd22", "Cd79b", "Cd79a", "Ebf1",  #B cells (NB some of them from human settings)
+    "Krt7", "Krt19", #CCs
+    "Epcam", "Sox9", "Clu", "Dmbt1", #Liver progenistor cells / oval cells. Also positive for CC markers above
+    "Fcgr4", "Ly6g", "Chil3", "Slpi", "S100a9","S100a8", "Retnig", "Sepx1", "Csf3r",   #Ly6g is neutrophil marker if also Lyz2 negative
+    "Cd209a", "Lsp1", "Cd74", "Itgax", #DCs marker (latter in human studies at least)
+    "Bcl11a", "Runx2", "Ccr9", "Siglech", "Spib", "Irf8" #Plasmacytoid DC
+  )
+
+
+
+heatmapGS <- markerHeatmap(
+  seMarker = markersGS, 
+  cutOff = "FDR <= 0.01 & Log2FC >= 1.25", 
+  labelMarkers = markerGenes,
+  transpose = TRUE
+)
+
+ComplexHeatmap::draw(heatmapGS, heatmap_legend_side = "bot", annotation_legend_side = "bot")
+plotPDF(heatmapGS, name = "GeneScores-Marker-Heatmap_HC_CC_OC_res3", width = 8, height = 6, ArchRProj = MergedProj_HC_CC_OC, addDOC = FALSE)
+
+
+#Evaluate marker gene expression in UMAP
+MergedProj_HC_CC_OC <- addImputeWeights(MergedProj_HC_CC_OC)
+p <- plotEmbedding(
+    ArchRProj = MergedProj_HC_CC_OC, 
+    colorBy = "GeneScoreMatrix", 
+    name = "Reln", 
+    embedding = "UMAP",
+    quantCut = c(0.01, 0.95),
+    imputeWeights = getImputeWeights(MergedProj_HC_CC_OC)
+)
+
+
+
+#Identification of the genes that separate C13 (potential doublets) from C14. This was done because I had a hypothesis that C13 might be doublets. But the genes in this cluster were very similar to cholangiocyte cluster C14. By doing this analysis
+#I identified the genes that separate the two alike clusters from each other, which were endothelial genes expressed in C13, i.e. C13 is a doublet cluster consisting of Cholangiocytes + Endothelial cells. 
+markerTest_C13_C14 <- getMarkerFeatures(
+  ArchRProj = MergedProj_HC_CC_OC, 
+  useMatrix = "GeneScoreMatrix",
+  groupBy = "Clusters",
+  testMethod = "wilcoxon",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  useGroups = "C13",
+  bgdGroups = "C14"
+)
+
+markerList <- getMarkers(markerTest_C13_C14, cutOff = "FDR <= 0.01 & Log2FC >= 1.25")
+write.table(markerList, file = "Merged_CC_OC_HC_res3_C13C14.csv", row.names=F, sep=",") # this list contains the endothelial genes that were mentioned in the last comment. 
+
+
+
+
+#Identification of the genes that separate C16 (potential doublets) from C14. 
+#Based on which it was concluded that also C16 is a doublet cluster
+markerTest_C16_C14 <- getMarkerFeatures(
+  ArchRProj = MergedProj_HC_CC_OC, 
+  useMatrix = "GeneScoreMatrix",
+  groupBy = "Clusters",
+  testMethod = "wilcoxon",
+  bias = c("TSSEnrichment", "log10(nFrags)"),
+  useGroups = "C16",
+  bgdGroups = "C14"
+)
+
+
+markerList <- getMarkers(markerTest_C16_C14, cutOff = "FDR <= 0.01 & Log2FC >= 1.25")
+write.table(markerList, file = "Merged_CC_OC_HC_res3_C16C14.csv", row.names=F, sep=",") 
+
+
+
+
+
+#The IDs of those epithelial doublets I want to remove from the overall merged 8-sample object
+idxSample <- BiocGenerics::which(MergedProj_HC_CC_OC$Clusters %in% c("C1","C2","C3","C9","C10","C11","C12","C13","C15","C16","C17","C18","C19","C20","C22"))
+cellsSample <- MergedProj_HC_CC_OC$cellNames[idxSample]
+
+
+#Highlight the removed epithelial doublets on the overall 8-sample object
+p1 <- plotEmbedding(ArchRProj = Proj_WD_Chow, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", highlightCells=cellsSample, keepAxis=TRUE)
+plotPDF(p1, name = "QC-UMAPs_merged_CC_OC_HCDoub.pdf", ArchRProj = Proj_WD_Chow, addDOC = FALSE, width = 5, height = 5)
+
+
+#Removal of epithelial doublets to generate the final merged dataset that contains no doublets. 
+idxSample <- BiocGenerics::which(!(Proj_WD_Chow$cellNames %in% cellsSample))
+cellsSample <- Proj_WD_Chow$cellNames[idxSample]
+Proj_WD_Chow_clean<-Proj_WD_Chow[cellsSample, ] 
+
+
+
+#Highlight removed epithelial doublets on the sample-separated UMAP plots that were generated previously when other doublets were removed previously
+idxSample <- BiocGenerics::which(MergedProj_HC_CC_OC$Clusters %in% c("C1","C2","C3","C9","C10","C11","C12","C13","C15","C16","C17","C18","C19","C20","C22") & MergedProj_HC_CC_OC$Sample=="Chow4")
+cellsSample <- MergedProj_HC_CC_OC$cellNames[idxSample]
+p1 <- plotEmbedding(ArchRProj = Cleaner_Chow4_rec, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", highlightCells=cellsSample, keepAxis=TRUE)
+plotPDF(p1, name = "QC-UMAPs_Chow4_CC_OC_HCDoub.pdf", ArchRProj = Proj_WD_Chow, addDOC = FALSE, width = 5, height = 5)
+
+
+
+
+
+#QC plots after the final filtering step. 
+df <- getCellColData(Proj_WD_Chow_clean, select = c("log10(nFrags)", "TSSEnrichment"))
+p <- ggPoint(
+    x = df[,1], 
+    y = df[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df[,1], probs = 1)),
+    ylim = c(0, quantile(df[,2], probs = 1))
+) + geom_hline(yintercept = 4, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+plotPDF(p, name = "TSS-vs-Frags_F3_CCOCHC_RemDoub.pdf", ArchRProj = Proj_WD_Chow_clean, addDOC = FALSE)
+
+
+
+
+
+
+#Generation of sample-separated QC plots
+#Example of one sample
+
+#Subset droplets coming from a given sample
+idxSample <- BiocGenerics::which(Proj_WD_Chow_clean$Sample %in% "WD1")
+cellsSample <- Proj_WD_Chow_clean$cellNames[idxSample]
+Proj_WD_Chow_clean_WD1<- Proj_WD_Chow_clean[cellsSample, ]
+
+
+#QC plots  
+df <- getCellColData(Proj_WD_Chow_clean_WD1, select = c("log10(nFrags)", "TSSEnrichment"))
+p <- ggPoint(
+    x = df[,1], 
+    y = df[,2], 
+    colorDensity = TRUE,
+    continuousSet = "sambaNight",
+    xlabel = "Log10 Unique Fragments",
+    ylabel = "TSS Enrichment",
+    xlim = c(log10(500), quantile(df[,1], probs = 1)),
+    ylim = c(0, quantile(df[,2], probs = 1))
+) + geom_hline(yintercept = 4, lty = "dashed") + geom_vline(xintercept = 3, lty = "dashed")
+plotPDF(p, name = "TSS-vs-Frags_F3_CCOCHC_RemDoub_WD1.pdf", ArchRProj = Proj_WD_Chow_clean_WD1, addDOC = FALSE)
+
+
+
+
+
+#Sample statistics of the clean merged object
+p1 <- plotGroups(
+    ArchRProj = Proj_WD_Chow_clean, 
+    groupBy = "Sample", 
+    colorBy = "cellColData", 
+    name = "TSSEnrichment",
+    plotAs = "ridges"
+   )
+
+
+p2 <- plotGroups(
+    ArchRProj = Proj_WD_Chow_clean, 
+    groupBy = "Sample", 
+    colorBy = "cellColData", 
+    name = "TSSEnrichment",
+    plotAs = "violin",
+    alpha = 0.4,
+    addBoxPlot = TRUE
+   )
+
+p3 <- plotGroups(
+    ArchRProj = Proj_WD_Chow_clean, 
+    groupBy = "Sample", 
+    colorBy = "cellColData", 
+    name = "log10(nFrags)",
+    plotAs = "ridges"
+   )
+
+p4 <- plotGroups(
+    ArchRProj = Proj_WD_Chow_clean, 
+    groupBy = "Sample", 
+    colorBy = "cellColData", 
+    name = "log10(nFrags)",
+    plotAs = "violin",
+    alpha = 0.4,
+    addBoxPlot = TRUE
+   )
+
+plotPDF(p1,p2,p3,p4, name = "QC-Sample-Statistics_clean.pdf", ArchRProj = Proj_WD_Chow_clean, addDOC = FALSE, width = 4, height = 4)
+
+
+
+
+#Additional QC plots of clean merged object
+p1 <- plotFragmentSizes(ArchRProj = Proj_WD_Chow_clean)
+p2 <- plotTSSEnrichment(ArchRProj = Proj_WD_Chow_clean)
+plotPDF(p1,p2, name = "QC-Sample-FragSizes-TSSProfile_clean.pdf", ArchRProj = Proj_WD_Chow_clean, addDOC = FALSE, width = 5, height = 5)
+
+
+
+
+#Reclustering of the clean merged object
+
+#Dimensional reduction
+Proj_WD_Chow_clean <- addIterativeLSI(
+    ArchRProj = Proj_WD_Chow_clean,
+    useMatrix = "TileMatrix", 
+    name = "IterativeLSI", 
+    iterations = 4,
+    clusterParams = list( 
+        resolution = c(2), 
+        sampleCells = 64654, 
+        n.start = 10
+    ), 
+    varFeatures = 25000, 
+    dimsToUse = 1:30,
+    sampleCellsPre=64654,
+    force=TRUE
+)
+
+
+
+#Clustering 
+Proj_WD_Chow_clean <- addClusters(
+    input = Proj_WD_Chow_clean,
+    reducedDims = "IterativeLSI",
+    method = "Seurat",
+    name = "Cluster",
+    resolution = 0.8,
+    knnAssign = 10,
+    force=TRUE,
+    k.param=40)
+
+
+
+#Counting nuclei per cluster
+cM <- confusionMatrix(paste0(Proj_WD_Chow_clean$Clusters), paste0(Proj_WD_Chow_clean$Sample))
+cM
+
+library(pheatmap)
+cM <- cM / Matrix::rowSums(cM)
+p <- pheatmap::pheatmap(
+    mat = as.matrix(cM), 
+    color = paletteContinuous("whiteBlue"), 
+    border_color = "black"
+)
+
+plotPDF(p, name = "cell_per_cluster_clean.pdf", ArchRProj = Proj_WD_Chow_clean, addDOC = FALSE)
+
+
+
+
+#Generate UMAP
+Proj_WD_Chow_clean <- addUMAP(
+    ArchRProj = Proj_WD_Chow_clean, 
+    reducedDims = "IterativeLSI", 
+    name = "UMAP", 
+    nNeighbors = 40, 
+    minDist = 0.4, 
+    metric = "cosine", 
+    force=TRUE
+)
+
+
+
+#Generate UMAP plots 
+p1 <- plotEmbedding(ArchRProj = Proj_WD_Chow_clean, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE, labelMeans=FALSE)
+p2 <- plotEmbedding(ArchRProj = Proj_WD_Chow_clean, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE)
+p3 <- plotEmbedding(ArchRProj = Proj_WD_Chow_clean, colorBy = "cellColData", name = "Sample", embedding = "UMAP", labelMeans=FALSE)
+p4 <- plotEmbedding(ArchRProj = Proj_WD_Chow_clean, colorBy = "cellColData", name = "nFrags", embedding = "UMAP", keepAxis=TRUE)
+p5 <- plotEmbedding(ArchRProj = Proj_WD_Chow_clean, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE)
+p6 <- plotEmbedding(ArchRProj = Proj_WD_Chow_clean, colorBy = "cellColData", name = "DoubletScore", embedding = "UMAP", keepAxis=TRUE)
+p7 <- plotEmbedding(ArchRProj = Proj_WD_Chow_clean, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE) 
+plotPDF(p1,p2,p3,p4,p5,p6,p7, name = "QC-UMAPs_MergedClean_4it_25KvarF_40knn_res08.pdf", ArchRProj = Proj_WD_Chow_clean_test, addDOC = FALSE, width = 5, height = 5)
+
+
+#Sample-separated UMAPs
+
+#Subsetting individual samples
+#Example of one sample
+idxSample <- BiocGenerics::which(Proj_WD_Chow_clean$Sample %in% "Chow1")
+cellsSample <- Proj_WD_Chow_clean$cellNames[idxSample]
+MergedProj_Chow1_clean<- Proj_WD_Chow_clean[cellsSample, ]
+
+#Plotting sample-separated UMAPs
+p1 <- plotEmbedding(ArchRProj = MergedProj_Chow1_clean, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5), labelMeans=FALSE)
+p2 <- plotEmbedding(ArchRProj = MergedProj_Chow2_clean, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5), labelMeans=FALSE)
+p3 <- plotEmbedding(ArchRProj = MergedProj_Chow3_clean, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5), labelMeans=FALSE)
+p4 <- plotEmbedding(ArchRProj = MergedProj_Chow4_clean, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5), labelMeans=FALSE)
+p5 <- plotEmbedding(ArchRProj = MergedProj_WD1_clean, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5), labelMeans=FALSE)
+p6 <- plotEmbedding(ArchRProj = MergedProj_WD2_clean, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5), labelMeans=FALSE)
+p7 <- plotEmbedding(ArchRProj = MergedProj_WD3_clean, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5), labelMeans=FALSE)
+p8 <- plotEmbedding(ArchRProj = MergedProj_WD4_clean, colorBy = "cellColData", name = "Clusters", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5), labelMeans=FALSE)
+
+p9 <- plotEmbedding(ArchRProj = MergedProj_Chow1_clean, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p10 <- plotEmbedding(ArchRProj = MergedProj_Chow2_clean, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p11 <- plotEmbedding(ArchRProj = MergedProj_Chow3_clean, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p12 <- plotEmbedding(ArchRProj = MergedProj_Chow4_clean, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p13 <- plotEmbedding(ArchRProj = MergedProj_WD1_clean, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p14 <- plotEmbedding(ArchRProj = MergedProj_WD2_clean, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p15 <- plotEmbedding(ArchRProj = MergedProj_WD3_clean, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p16 <- plotEmbedding(ArchRProj = MergedProj_WD4_clean, colorBy = "cellColData", name = "log10nFrags", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+
+p17 <- plotEmbedding(ArchRProj = MergedProj_Chow1_clean, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p18 <- plotEmbedding(ArchRProj = MergedProj_Chow2_clean, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p19 <- plotEmbedding(ArchRProj = MergedProj_Chow3_clean, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p20 <- plotEmbedding(ArchRProj = MergedProj_Chow4_clean, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p21 <- plotEmbedding(ArchRProj = MergedProj_WD1_clean, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p22 <- plotEmbedding(ArchRProj = MergedProj_WD2_clean, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p23 <- plotEmbedding(ArchRProj = MergedProj_WD3_clean, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+p24 <- plotEmbedding(ArchRProj = MergedProj_WD4_clean, colorBy = "cellColData", name = "DoubletEnrichment", embedding = "UMAP", keepAxis=TRUE, xlim=c(-19,12.5), ylim=c(-15.1,11.5))
+plotPDF(p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,p16,p17,p18,p19,p20,p21,p22,p23,p24, name = "QC-UMAPs_clean_SampleSep_Chow1to4_WD1to4.pdf", ArchRProj = Proj_WD_Chow_clean, addDOC = FALSE, width = 5, height = 5)
+
+
+
